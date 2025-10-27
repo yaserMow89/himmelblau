@@ -66,9 +66,10 @@ use himmelblau_unix_common::config::{split_username, HimmelblauConfig};
 use himmelblau_unix_common::constants::BROKER_APP_ID;
 use himmelblau_unix_common::constants::DEFAULT_CONFIG_PATH;
 use himmelblau_unix_common::hello_pin_complexity::is_simple_pin;
-use himmelblau_unix_common::unix_proto::{ClientRequest, ClientResponse};
+use himmelblau_unix_common::unix_proto::{ClientRequest, ClientResponse, PamAuthRequest, PamAuthResponse};
 use himmelblau_unix_common::user_map::UserMap;
 use himmelblau_unix_common::{auth_handle_mfa_resp, pam_fail};
+use himmelblau_unix_common::offline_mfa;
 use std::thread::sleep;
 
 use crate::pam::constants::*;
@@ -264,18 +265,11 @@ impl PamHooks for PamKanidm {
             None => cfg.map_name_to_upn(&account_id),
         };
 
-        let authtok = match pamh.get_authtok() {
-            Ok(Some(v)) => Some(v),
-            Ok(None) => {
-                if opts.use_first_pass {
-                    debug!("Don't have an authtok, returning PAM_AUTH_ERR");
-                    return PamResultCode::PAM_AUTH_ERR;
-                }
-                None
-            }
+        let mut daemon_client = match DaemonClientBlocking::new(cfg.get_socket_path().as_str()) {
+            Ok(dc) => dc,
             Err(e) => {
-                error!(err = ?e, "get_authtok");
-                return e;
+                error!(err = ?e, "Error DaemonClientBlocking::new()");
+                return PamResultCode::PAM_SERVICE_ERR;
             }
         };
 
@@ -286,15 +280,64 @@ impl PamHooks for PamKanidm {
                 return err;
             }
         };
+        let msg_printer = Arc::new(PamConvMessagePrinter::new(conv.clone()));
 
-        authenticate(
-            authtok,
-            &cfg,
-            &account_id,
-            &service,
-            opts,
-            Arc::new(PamConvMessagePrinter::new(conv)),
-        )
+        if opts.offline_mfa {
+            let password = match msg_printer.prompt_echo_off("Password/PIN: ") {
+                Some(cred) => cred,
+                None => {
+                    debug!("no password/PIN for offline auth");
+                    return PamResultCode::PAM_CRED_INSUFFICIENT;
+                }
+            };
+
+            let totp_code = msg_printer.prompt_echo_off("TOTP Code (optional): ");
+
+            let req = ClientRequest::PamAuthenticateStep(PamAuthRequest::OfflineAuth {
+                password,
+                totp_code,
+            });
+
+            match daemon_client.call_and_wait(&req, cfg.get_unix_sock_timeout()) {
+                Ok(ClientResponse::PamAuthenticateStepResponse(PamAuthResponse::Success)) => {
+                    debug!("Offline authentication successful");
+                    return PamResultCode::PAM_SUCCESS;
+                }
+                Ok(ClientResponse::PamAuthenticateStepResponse(PamAuthResponse::Denied(msg))) => {
+                    msg_printer.print_error(&msg);
+                    thread::sleep(Duration::from_secs(2));
+                    return PamResultCode::PAM_AUTH_ERR;
+                }
+                other => {
+                    error!(err = ?other, "Unexpected response for offline authentication");
+                    return PamResultCode::PAM_AUTH_ERR;
+                }
+            }
+        } else {
+            let authtok = match pamh.get_authtok() {
+                Ok(Some(v)) => Some(v),
+                Ok(None) => {
+                    if opts.use_first_pass {
+                        debug!("Don't have an authtok, returning PAM_AUTH_ERR");
+                        return PamResultCode::PAM_AUTH_ERR;
+                    }
+                    None
+                }
+                Err(e) => {
+                    error!(err = ?e, "get_authtok");
+                    return e;
+                }
+            };
+
+            authenticate(
+                authtok,
+                &cfg,
+                &account_id,
+                &service,
+                opts,
+                msg_printer,
+            )
+        }
     }
 
     #[instrument(skip(pamh, args, flags))]

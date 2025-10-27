@@ -69,6 +69,7 @@ pub enum PamResultCode {
 #[derive(Debug, Default)]
 pub struct Options {
     pub debug: bool,
+    pub offline_mfa: bool,
     pub use_first_pass: bool,
     pub ignore_unknown_user: bool,
     pub mfa_poll_prompt: bool,
@@ -90,6 +91,7 @@ impl TryFrom<&Vec<&CStr>> for Options {
 
         Ok(Options {
             debug: gopts.contains("debug"),
+            offline_mfa: gopts.contains("offline_mfa"),
             use_first_pass: gopts.contains("use_first_pass"),
             ignore_unknown_user: gopts.contains("ignore_unknown_user"),
             mfa_poll_prompt: gopts.contains("mfa_poll_prompt"),

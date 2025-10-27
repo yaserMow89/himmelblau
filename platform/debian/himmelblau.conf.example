@@ -6,3 +6,10 @@ local_groups = users
 home_attr = CN
 home_alias = CN
 use_etc_skel = true
+
+# Enable offline MFA authentication. Default is false.
+# offline_mfa_enabled = true
+
+# Optional: Specify a comma-separated list of Azure Entra ID Group UUIDs
+# Users must be members of these groups to use offline MFA.
+# offline_mfa_allow_groups = <GROUP_UUID_1>,<GROUP_UUID_2>

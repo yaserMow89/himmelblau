@@ -38,11 +38,12 @@ use himmelblau_unix_common::constants::{DEFAULT_APP_ID, DEFAULT_CONFIG_PATH};
 use himmelblau_unix_common::db::{Cache, CacheTxn, Db};
 use himmelblau_unix_common::idprovider::himmelblau::HimmelblauMultiProvider;
 use himmelblau_unix_common::idprovider::interface::Id;
+use himmelblau_unix_common::offline_mfa;
 use himmelblau_unix_common::resolver::{AuthSession, Resolver};
 use himmelblau_unix_common::unix_config::UidAttr;
 use himmelblau_unix_common::unix_passwd::{parse_etc_group, parse_etc_passwd};
 use himmelblau_unix_common::unix_proto::{
-    ClientRequest, ClientResponse, PamAuthResponse, TaskRequest, TaskResponse,
+    ClientRequest, ClientResponse, PamAuthRequest, PamAuthResponse, TaskRequest, TaskResponse,
 };
 use himmelblau_unix_common::user_map::UserMap;
 use himmelblau_unix_common::{tpm_init, tpm_loadable_machine_key, tpm_machine_key};
@@ -332,9 +333,21 @@ async fn handle_client(
                     trace!("pam authenticate step");
                     match &mut pam_auth_session_state {
                         Some(auth_session) => {
-                            match cachelayer
-                                .pam_account_authenticate_step(auth_session, pam_next_req)
-                                .await
+                            let pam_auth_response = match pam_next_req {
+                                PamAuthRequest::OfflineAuth { password, totp_code } => {
+                                    cachelayer.pam_account_authenticate_offline(
+                                        &cfg,
+                                        auth_session,
+                                        password,
+                                        totp_code,
+                                    ).await
+                                }
+                                _ => {
+                                    cachelayer.pam_account_authenticate_step(auth_session, pam_next_req).await
+                                }
+                            };
+
+                            match pam_auth_response
                                 .map(|pam_auth_response| pam_auth_response.into())
                                 .unwrap_or(ClientResponse::Error)
                             {
@@ -786,6 +799,20 @@ async fn handle_client(
                     };
                     cachelayer
                         .change_auth_token(&account_id, &token, &new_pin)
+                        .await
+                        .map(|_| ClientResponse::Ok)
+                        .unwrap_or(ClientResponse::Error)
+                }
+                .instrument(span)
+                .await
+            }
+            ClientRequest::EnrollOfflineMFA { account_id, password, totp_secret } => {
+                let account_id = account_id.to_lowercase();
+                let span = span!(Level::INFO, "enroll offline mfa req");
+                async {
+                    trace!("enroll offline mfa req for {}", account_id);
+                    cachelayer
+                        .enroll_offline_mfa(&cfg, &account_id, &password, totp_secret)
                         .await
                         .map(|_| ClientResponse::Ok)
                         .unwrap_or(ClientResponse::Error)

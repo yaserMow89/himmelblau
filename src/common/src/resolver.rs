@@ -49,6 +49,8 @@ use kanidm_hsm_crypto::{
 use tokio::sync::broadcast;
 
 use himmelblau::auth::UserToken as UnixUserToken;
+use crate::config::HimmelblauConfig;
+use crate::offline_mfa;
 
 const NXCACHE_SIZE: NonZeroUsize = unsafe { NonZeroUsize::new_unchecked(128) };
 
@@ -743,10 +745,98 @@ where
                 self.refresh_usertoken(&account_id, item).await
             }
         }
-        .map(|t| {
-            trace!("token -> {:?}", t);
-            t
-        })
+            .map(|t| {
+                trace!("token -> {:?}", t);
+                t
+            })
+    }
+
+    pub async fn pam_account_authenticate_offline(
+        &self,
+        cfg: &HimmelblauConfig,
+        auth_session: &mut AuthSession,
+        password: String,
+        totp_code: Option<String>,
+    ) -> Result<PamAuthResponse, ()> {
+        let (account_id, user_token) = match auth_session {
+            AuthSession::InProgress {
+                account_id,
+                token: Some(token),
+                ..
+            } => (account_id.clone(), token.clone()),
+            _ => {
+                error!("Offline authentication called without an in-progress session or user token");
+                return Ok(PamAuthResponse::Denied("Offline authentication failed: No user token available.".to_string()));
+            }
+        };
+
+        // Check if offline MFA is enabled globally
+        if !cfg.get_offline_mfa_enabled() {
+            error!("Offline MFA is disabled in configuration.");
+            return Ok(PamAuthResponse::Denied("Offline authentication is disabled.".to_string()));
+        }
+
+        // Check if user is in allowed groups for offline MFA, if configured
+        let allowed_groups = cfg.get_offline_mfa_allow_groups();
+        if !allowed_groups.is_empty() {
+            let user_groups: BTreeSet<_> = user_token
+                .groups
+                .iter()
+                .map(|g| g.uuid.hyphenated().to_string())
+                .collect();
+            let allowed_groups_set: BTreeSet<_> = allowed_groups.into_iter().collect();
+
+            if user_groups.intersection(&allowed_groups_set).next().is_none() {
+                error!("User {} is not in any allowed groups for offline MFA.", account_id);
+                return Ok(PamAuthResponse::Denied("Offline authentication is not allowed for this user.".to_string()));
+            }
+        }
+
+        let mut dbtxn = self.db.write().await;
+        let mut hsm_lock = self.hsm.lock().await;
+
+        // 1. Verify password/PIN
+        let password_ok = dbtxn
+            .check_account_password(user_token.uuid, &password, hsm_lock.deref_mut(), &self.hmac_key)
+            .map_err(|e| {
+                error!("Error checking offline password: {:?}", e);
+                ()
+            })?;
+
+        if !password_ok {
+            return Ok(PamAuthResponse::Denied("Offline authentication failed: Invalid password/PIN.".to_string()));
+        }
+
+        // 2. Verify TOTP if provided
+        if let Some(code) = totp_code {
+            let totp_secret = dbtxn
+                .get_account_totp_secret(user_token.uuid, hsm_lock.deref_mut(), &self.hmac_key)
+                .map_err(|e| {
+                    error!("Error retrieving TOTP secret: {:?}", e);
+                    ()
+                })?;
+
+            match totp_secret {
+                Some(secret) => {
+                    let totp_ok = offline_mfa::verify_totp_code(&secret, &code)
+                        .map_err(|e| {
+                            error!("Error verifying TOTP code: {:?}", e);
+                            ()
+                        })?;
+                    if !totp_ok {
+                        return Ok(PamAuthResponse::Denied("Offline authentication failed: Invalid TOTP code.".to_string()));
+                    }
+                }
+                None => {
+                    // TOTP code was provided but no secret is stored.
+                    return Ok(PamAuthResponse::Denied("Offline authentication failed: TOTP not configured for this user.".to_string()));
+                }
+            }
+        }
+
+        // If we reach here, both password and TOTP (if applicable) are correct.
+        *auth_session = AuthSession::Success(account_id.to_string());
+        Ok(PamAuthResponse::Success)
     }
 
     async fn get_grouptoken(&self, grp_id: Id) -> Result<Option<GroupToken>, ()> {
@@ -1296,6 +1386,79 @@ where
         }))
     }
 
+    pub async fn enroll_offline_mfa(
+        &self,
+        cfg: &HimmelblauConfig,
+        account_id: &str,
+        password: &str,
+        totp_secret: Option<Vec<u8>>,
+    ) -> Result<(), ()> {
+        let user_token = self.get_usertoken(Id::Name(account_id.to_string())).await?
+            .ok_or_else(|| {
+                error!("User {} not found for offline MFA enrollment", account_id);
+                ()
+            })?;
+
+        // Check if offline MFA is enabled globally
+        if !cfg.get_offline_mfa_enabled() {
+            error!("Offline MFA enrollment is disabled in configuration.");
+            return Err(());
+        }
+
+        // Check if user is in allowed groups for offline MFA enrollment, if configured
+        let allowed_groups = cfg.get_offline_mfa_allow_groups();
+        if !allowed_groups.is_empty() {
+            let user_groups: BTreeSet<_> = user_token
+                .groups
+                .iter()
+                .map(|g| g.uuid.hyphenated().to_string())
+                .collect();
+            let allowed_groups_set: BTreeSet<_> = allowed_groups.into_iter().collect();
+
+            if user_groups.intersection(&allowed_groups_set).next().is_none() {
+                error!("User {} is not in any allowed groups for offline MFA enrollment.", account_id);
+                return Err(());
+            }
+        }
+
+        let mut dbtxn = self.db.write().await;
+        let mut hsm_lock = self.hsm.lock().await;
+
+        // Update password/PIN
+        dbtxn
+            .update_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &self.hmac_key)
+            .map_err(|e| {
+                error!("Error updating offline password for {}: {:?}", account_id, e);
+                ()
+            })?;
+
+        // Update TOTP secret if provided
+        if let Some(secret) = totp_secret {
+            dbtxn
+                .update_account_totp_secret(user_token.uuid, &secret, hsm_lock.deref_mut(), &self.hmac_key)
+                .map_err(|e| {
+                    error!("Error updating TOTP secret for {}: {:?}", account_id, e);
+                    ()
+                })?;
+        } else {
+            // If no TOTP secret is provided, and one exists, we should clear it.
+            // This allows disabling TOTP for offline MFA.
+            dbtxn
+                .update_account_totp_secret(user_token.uuid, &[], hsm_lock.deref_mut(), &self.hmac_key)
+                .map_err(|e| {
+                    error!("Error clearing TOTP secret for {}: {:?}", account_id, e);
+                    ()
+                })?;
+        }
+
+        dbtxn.commit().map_err(|e| {
+            error!("Error committing DB transaction for offline MFA enrollment: {:?}", e);
+            ()
+        })?;
+
+        Ok(())
+    }
+
     pub async fn test_connection(&self) -> bool {
         let state = self.get_cachestate(None).await;
         match state {
@@ -1303,6 +1466,548 @@ where
                 trace!("Offline -> no change");
                 false
             }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::idprovider::interface::{AuthResult, CacheState, IdProvider, UserTokenState};
+    use crate::unix_proto::PamAuthRequest;
+    use async_trait::async_trait;
+    use kanidm_hsm_crypto::{provider::BoxedDynTpm, provider::SoftTpm, AuthValue};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    // Mock IdProvider for testing
+    struct MockIdProvider;
+
+    #[async_trait]
+    impl IdProvider for MockIdProvider {
+        async fn configure_hsm_keys(
+            &self,
+            _dbtxn: &mut dyn CacheTxn,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+        ) -> Result<(), IdpError> {
+            Ok(())
+        }
+
+        async fn unix_user_get(
+            &self,
+            _account_id: &Id,
+            _token: Option<&UserToken>,
+            _dbtxn: &mut dyn CacheTxn,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+        ) -> Result<UserTokenState, IdpError> {
+            Ok(UserTokenState::NotFound)
+        }
+
+        async fn unix_group_get(
+            &self,
+            _grp_id: &Id,
+            _tpm: &mut BoxedDynTpm,
+        ) -> Result<GroupToken, IdpError> {
+            Err(IdpError::NotFound)
+        }
+
+        async fn unix_user_online_auth_init(
+            &self,
+            _account_id: &str,
+            _token: Option<&UserToken>,
+            _no_hello_pin: bool,
+            _dbtxn: &mut dyn CacheTxn,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+            _shutdown_rx: &broadcast::Receiver<()>,
+        ) -> Result<(AuthResult, AuthCredHandler), IdpError> {
+            Err(IdpError::NotFound)
+        }
+
+        async fn unix_user_online_auth_step(
+            &self,
+            _account_id: &str,
+            _token: &UserToken,
+            _service: &str,
+            _no_hello_pin: bool,
+            _cred_handler: &mut AuthCredHandler,
+            _pam_next_req: PamAuthRequest,
+            _dbtxn: &mut dyn CacheTxn,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+            _shutdown_rx: &broadcast::Receiver<()>,
+        ) -> Result<(AuthResult, AuthCacheAction), IdpError> {
+            Err(IdpError::NotFound)
+        }
+
+        async fn unix_user_offline_auth_init(
+            &self,
+            _account_id: &str,
+            _token: Option<&UserToken>,
+            _no_hello_pin: bool,
+            _dbtxn: &mut dyn CacheTxn,
+        ) -> Result<(AuthResult, AuthCredHandler), IdpError> {
+            Err(IdpError::NotFound)
+        }
+
+        async fn unix_user_offline_auth_step(
+            &self,
+            _account_id: &str,
+            _token: &UserToken,
+            _cred_handler: &mut AuthCredHandler,
+            _pam_next_req: PamAuthRequest,
+            _dbtxn: &mut dyn CacheTxn,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+            _online_at_init: bool,
+        ) -> Result<AuthResult, IdpError> {
+            Err(IdpError::NotFound)
+        }
+
+        async fn unix_user_access(
+            &self,
+            _account_id: &Id,
+            _scopes: Vec<String>,
+            _token: Option<&UserToken>,
+            _client_id: Option<String>,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+        ) -> Result<UnixUserToken, IdpError> {
+            Err(IdpError::NotFound)
+        }
+
+        async fn unix_user_ccaches(
+            &self,
+            _account_id: &Id,
+            _token: Option<&UserToken>,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+        ) -> (Vec<u8>, Vec<u8>) {
+            (Vec::new(), Vec::new())
+        }
+
+        async fn unix_user_prt_cookie(
+            &self,
+            _account_id: &Id,
+            _token: Option<&UserToken>,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+        ) -> Result<String, IdpError> {
+            Err(IdpError::NotFound)
+        }
+
+        async fn change_auth_token(
+            &self,
+            _account_id: &str,
+            _token: &UnixUserToken,
+            _new_tok: &str,
+            _dbtxn: &mut dyn CacheTxn,
+            _tpm: &mut BoxedDynTpm,
+            _machine_key: &MachineKey,
+        ) -> Result<bool, IdpError> {
+            Ok(false)
+        }
+
+        async fn check_online(&self, _tpm: &mut BoxedDynTpm, _now: SystemTime) -> bool {
+            true
+        }
+
+        async fn get_cachestate(&self, _account_id: Option<&str>) -> CacheState {
+            CacheState::Online
+        }
+    }
+
+    // Helper function to create a Resolver for tests
+    async fn setup_resolver(
+        offline_mfa_enabled: bool,
+        offline_mfa_allow_groups: Vec<String>,
+    ) -> (Resolver<MockIdProvider>, HimmelblauConfig, UserToken) {
+        sketching::test_init();
+
+        let db = Db::new("").expect("failed to create db");
+        let mut dbtxn = db.write().await;
+        dbtxn.migrate().expect("failed to migrate db");
+        dbtxn.commit().expect("failed to commit db");
+
+        let mut hsm = BoxedDynTpm::new(SoftTpm::new());
+        let auth_value = AuthValue::ephemeral().unwrap();
+        let machine_key = hsm.root_storage_key_create(&auth_value).unwrap();
+        let machine_key = hsm
+            .root_storage_key_load(&auth_value, &machine_key)
+            .unwrap();
+
+        let resolver = Resolver::new(
+            db,
+            MockIdProvider,
+            hsm,
+            machine_key,
+            3600, // timeout_seconds
+            vec![],
+            "/bin/bash".to_string(),
+            "/home/".to_string(),
+            HomeAttr::Name,
+            Some(HomeAttr::Spn),
+            UidAttr::Name,
+            UidAttr::Name,
+            vec![],
+        )
+        .await
+        .expect("failed to create resolver");
+
+        let mut cfg = HimmelblauConfig::new(None).unwrap();
+        cfg.config.set(
+            "global",
+            "offline_mfa_enabled",
+            Some(offline_mfa_enabled.to_string()),
+        );
+        if !offline_mfa_allow_groups.is_empty() {
+            cfg.config.set(
+                "global",
+                "offline_mfa_allow_groups",
+                Some(offline_mfa_allow_groups.join(",")),
+            );
+        }
+
+        let user_token = UserToken {
+            name: "testuser".to_string(),
+            spn: "testuser@example.com".to_string(),
+            displayname: "Test User".to_string(),
+            real_gidnumber: Some(1000),
+            gidnumber: 1000,
+            uuid: uuid::uuid!("0302b99c-f0f6-41ab-9492-852692b0fd16"),
+            shell: None,
+            groups: vec![],
+            tenant_id: Some(uuid::uuid!("58e8a301-2502-4814-81c5-a4d17c399a45")),
+            valid: true,
+        };
+
+        let mut dbtxn = resolver.db.write().await;
+        dbtxn
+            .update_account(&user_token, 0)
+            .expect("failed to update account");
+        dbtxn.commit().expect("failed to commit db");
+
+        (resolver, cfg, user_token)
+    }
+
+    #[tokio::test]
+    async fn test_enroll_offline_mfa_success() {
+        let (resolver, cfg, user_token) = setup_resolver(true, vec![]).await;
+        let password = "testpassword";
+        let totp_secret = Some(offline_mfa::generate_totp_secret());
+
+        let result = resolver
+            .enroll_offline_mfa(&cfg, &user_token.name, password, totp_secret.clone())
+            .await;
+        assert!(result.is_ok());
+
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+
+        // Verify password
+        let password_ok = dbtxn
+            .check_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &resolver.hmac_key)
+            .expect("failed to check password");
+        assert!(password_ok);
+
+        // Verify TOTP secret
+        let stored_secret = dbtxn
+            .get_account_totp_secret(user_token.uuid, hsm_lock.deref_mut(), &resolver.hmac_key)
+            .expect("failed to get totp secret");
+        assert_eq!(stored_secret, totp_secret);
+    }
+
+    #[tokio::test]
+    async fn test_enroll_offline_mfa_disabled_globally() {
+        let (resolver, cfg, user_token) = setup_resolver(false, vec![]).await; // offline_mfa_enabled = false
+        let password = "testpassword";
+        let totp_secret = Some(offline_mfa::generate_totp_secret());
+
+        let result = resolver
+            .enroll_offline_mfa(&cfg, &user_token.name, password, totp_secret)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_enroll_offline_mfa_not_in_allowed_group() {
+        let group_uuid = uuid::uuid!("11111111-1111-1111-1111-111111111111");
+        let (resolver, cfg, user_token) = setup_resolver(true, vec![group_uuid.hyphenated().to_string()]).await; // User not in this group
+        let password = "testpassword";
+        let totp_secret = Some(offline_mfa::generate_totp_secret());
+
+        let result = resolver
+            .enroll_offline_mfa(&cfg, &user_token.name, password, totp_secret)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_enroll_offline_mfa_in_allowed_group() {
+        let group_uuid = uuid::uuid!("11111111-1111-1111-1111-111111111111");
+        let (resolver, cfg, mut user_token) = setup_resolver(true, vec![group_uuid.hyphenated().to_string()]).await;
+
+        // Add user to the allowed group
+        user_token.groups.push(GroupToken {
+            name: "allowed_group".to_string(),
+            spn: "allowed_group@example.com".to_string(),
+            gidnumber: 2000,
+            uuid: group_uuid,
+        });
+        let mut dbtxn = resolver.db.write().await;
+        dbtxn.update_account(&user_token, 0).expect("failed to update account with group");
+        dbtxn.update_group(&user_token.groups[0], 0).expect("failed to update group");
+        dbtxn.commit().expect("failed to commit db");
+
+        let password = "testpassword";
+        let totp_secret = Some(offline_mfa::generate_totp_secret());
+
+        let result = resolver
+            .enroll_offline_mfa(&cfg, &user_token.name, password, totp_secret.clone())
+            .await;
+        assert!(result.is_ok());
+
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+        let stored_secret = dbtxn
+            .get_account_totp_secret(user_token.uuid, hsm_lock.deref_mut(), &resolver.hmac_key)
+            .expect("failed to get totp secret");
+        assert_eq!(stored_secret, totp_secret);
+    }
+
+    #[tokio::test]
+    async fn test_pam_account_authenticate_offline_success() {
+        let (resolver, cfg, user_token) = setup_resolver(true, vec![]).await;
+        let password = "testpassword";
+        let totp_secret = offline_mfa::generate_totp_secret();
+
+        // Enroll offline MFA first
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+        dbtxn.update_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.update_account_totp_secret(user_token.uuid, &totp_secret, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.commit().unwrap();
+        drop(hsm_lock);
+        drop(dbtxn);
+
+        let mut auth_session = AuthSession::InProgress {
+            account_id: user_token.name.clone(),
+            service: "test_service".to_string(),
+            id: Id::Name(user_token.name.clone()),
+            token: Some(Box::new(user_token.clone())),
+            online_at_init: false,
+            cred_handler: AuthCredHandler::None,
+            shutdown_rx: broadcast::channel(1).subscribe(),
+            no_hello_pin: false,
+        };
+
+        let generated_code = offline_mfa::generate_totp_code(&totp_secret).unwrap();
+
+        let result = resolver
+            .pam_account_authenticate_offline(&cfg, &mut auth_session, password.to_string(), Some(generated_code))
+            .await;
+        assert!(matches!(result, Ok(PamAuthResponse::Success)));
+        assert!(matches!(auth_session, AuthSession::Success(_)));
+    }
+
+    #[tokio::test]
+    async fn test_pam_account_authenticate_offline_invalid_password() {
+        let (resolver, cfg, user_token) = setup_resolver(true, vec![]).await;
+        let password = "testpassword";
+        let totp_secret = offline_mfa::generate_totp_secret();
+
+        // Enroll offline MFA first
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+        dbtxn.update_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.update_account_totp_secret(user_token.uuid, &totp_secret, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.commit().unwrap();
+        drop(hsm_lock);
+        drop(dbtxn);
+
+        let mut auth_session = AuthSession::InProgress {
+            account_id: user_token.name.clone(),
+            service: "test_service".to_string(),
+            id: Id::Name(user_token.name.clone()),
+            token: Some(Box::new(user_token.clone())),
+            online_at_init: false,
+            cred_handler: AuthCredHandler::None,
+            shutdown_rx: broadcast::channel(1).subscribe(),
+            no_hello_pin: false,
+        };
+
+        let generated_code = offline_mfa::generate_totp_code(&totp_secret).unwrap();
+
+        let result = resolver
+            .pam_account_authenticate_offline(&cfg, &mut auth_session, "wrongpassword".to_string(), Some(generated_code))
+            .await;
+        assert!(matches!(result, Ok(PamAuthResponse::Denied(_))));
+        assert!(matches!(auth_session, AuthSession::InProgress { .. })); // Should not transition to Success
+    }
+
+    #[tokio::test]
+    async fn test_pam_account_authenticate_offline_invalid_totp() {
+        let (resolver, cfg, user_token) = setup_resolver(true, vec![]).await;
+        let password = "testpassword";
+        let totp_secret = offline_mfa::generate_totp_secret();
+
+        // Enroll offline MFA first
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+        dbtxn.update_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.update_account_totp_secret(user_token.uuid, &totp_secret, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.commit().unwrap();
+        drop(hsm_lock);
+        drop(dbtxn);
+
+        let mut auth_session = AuthSession::InProgress {
+            account_id: user_token.name.clone(),
+            service: "test_service".to_string(),
+            id: Id::Name(user_token.name.clone()),
+            token: Some(Box::new(user_token.clone())),
+            online_at_init: false,
+            cred_handler: AuthCredHandler::None,
+            shutdown_rx: broadcast::channel(1).subscribe(),
+            no_hello_pin: false,
+        };
+
+        let result = resolver
+            .pam_account_authenticate_offline(&cfg, &mut auth_session, password.to_string(), Some("123456".to_string())) // Invalid TOTP
+            .await;
+        assert!(matches!(result, Ok(PamAuthResponse::Denied(_))));
+        assert!(matches!(auth_session, AuthSession::InProgress { .. })); // Should not transition to Success
+    }
+
+    #[tokio::test]
+    async fn test_pam_account_authenticate_offline_totp_required_but_not_configured() {
+        let (resolver, cfg, user_token) = setup_resolver(true, vec![]).await;
+        let password = "testpassword";
+
+        // Enroll offline MFA with only password
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+        dbtxn.update_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.commit().unwrap();
+        drop(hsm_lock);
+        drop(dbtxn);
+
+        let mut auth_session = AuthSession::InProgress {
+            account_id: user_token.name.clone(),
+            service: "test_service".to_string(),
+            id: Id::Name(user_token.name.clone()),
+            token: Some(Box::new(user_token.clone())),
+            online_at_init: false,
+            cred_handler: AuthCredHandler::None,
+            shutdown_rx: broadcast::channel(1).subscribe(),
+            no_hello_pin: false,
+        };
+
+        let result = resolver
+            .pam_account_authenticate_offline(&cfg, &mut auth_session, password.to_string(), Some("123456".to_string())) // TOTP provided
+            .await;
+        assert!(matches!(result, Ok(PamAuthResponse::Denied(_))));
+        assert!(matches!(auth_session, AuthSession::InProgress { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_pam_account_authenticate_offline_disabled_globally() {
+        let (resolver, cfg, user_token) = setup_resolver(false, vec![]).await; // offline_mfa_enabled = false
+        let password = "testpassword";
+        let totp_secret = offline_mfa::generate_totp_secret();
+
+        // Enroll offline MFA first (this part should still work as enrollment is separate from auth)
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+        dbtxn.update_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.update_account_totp_secret(user_token.uuid, &totp_secret, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.commit().unwrap();
+        drop(hsm_lock);
+        drop(dbtxn);
+
+        let mut auth_session = AuthSession::InProgress {
+            account_id: user_token.name.clone(),
+            service: "test_service".to_string(),
+            id: Id::Name(user_token.name.clone()),
+            token: Some(Box::new(user_token.clone())),
+            online_at_init: false,
+            cred_handler: AuthCredHandler::None,
+            shutdown_rx: broadcast::channel(1).subscribe(),
+            no_hello_pin: false,
+        };
+
+        let generated_code = offline_mfa::generate_totp_code(&totp_secret).unwrap();
+
+        let result = resolver
+            .pam_account_authenticate_offline(&cfg, &mut auth_session, password.to_string(), Some(generated_code))
+            .await;
+        assert!(matches!(result, Ok(PamAuthResponse::Denied(_))));
+        assert!(matches!(auth_session, AuthSession::InProgress { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_pam_account_authenticate_offline_not_in_allowed_group() {
+        let group_uuid = uuid::uuid!("11111111-1111-1111-1111-111111111111");
+        let (resolver, cfg, user_token) = setup_resolver(true, vec![group_uuid.hyphenated().to_string()]).await; // User not in this group
+        let password = "testpassword";
+        let totp_secret = offline_mfa::generate_totp_secret();
+
+        // Enroll offline MFA first
+        let mut dbtxn = resolver.db.write().await;
+        let mut hsm_lock = resolver.hsm.lock().await;
+        dbtxn.update_account_password(user_token.uuid, password, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.update_account_totp_secret(user_token.uuid, &totp_secret, hsm_lock.deref_mut(), &resolver.hmac_key).unwrap();
+        dbtxn.commit().unwrap();
+        drop(hsm_lock);
+        drop(dbtxn);
+
+        let mut auth_session = AuthSession::InProgress {
+            account_id: user_token.name.clone(),
+            service: "test_service".to_string(),
+            id: Id::Name(user_token.name.clone()),
+            token: Some(Box::new(user_token.clone())),
+            online_at_init: false,
+            cred_handler: AuthCredHandler::None,
+            shutdown_rx: broadcast::channel(1).subscribe(),
+            no_hello_pin: false,
+        };
+
+        let generated_code = offline_mfa::generate_totp_code(&totp_secret).unwrap();
+
+        let result = resolver
+            .pam_account_authenticate_offline(&cfg, &mut auth_session, password.to_string(), Some(generated_code))
+            .await;
+        assert!(matches!(result, Ok(PamAuthResponse::Denied(_))));
+        assert!(matches!(auth_session, AuthSession::InProgress { .. }));
+    }
+}
+</final_file_content>
+
+IMPORTANT: For any future changes to this file, use the final_file_content shown above as your reference. This content reflects the current state of the file, including any auto-formatting (e.g., if you used single quotes but the formatter converted them to double quotes). Always base your SEARCH/REPLACE operations on this final version to ensure accuracy.
+
+<environment_details>
+# Visual Studio Code Visible Files
+src/common/src/resolver.rs
+
+# Visual Studio Code Open Tabs
+src/common/src/pam.rs
+src/common/Cargo.toml
+src/common/src/lib.rs
+src/pam/src/pam/mod.rs
+src/common/src/unix_proto.rs
+src/common/src/config.rs
+src/daemon/src/daemon.rs
+src/common/src/offline_mfa.rs
+src/common/src/db.rs
+src/common/src/resolver.rs
+
+# Current Time
+10/27/2025, 8:47:18 AM (Europe/Berlin, UTC+1:00)
+
+# Context Window Usage
+409,675 / 1,048.576K tokens used (39%)
+
+# Current Mode
+ACT MODE
             CacheState::OfflineNextCheck(_time) => {
                 let mut hsm_lock = self.hsm.lock().await;
 

@@ -15,6 +15,51 @@ The PAM and NSS modules communicate with Entra ID via the himmelblaud daemon. Hi
 supports Intune device enrollment, policy enforcement, and marking devices as compliant with
 Intune MDM policies.
 
+## Offline Authentication with MFA
+
+Himmelblau now supports offline authentication with Multi-Factor Authentication (MFA). This feature allows users to authenticate to their Linux machines even when there is no network connectivity to Azure Entra ID. It leverages locally stored credentials (password/PIN) and Time-based One-Time Passwords (TOTP) for the second factor.
+
+### Configuration
+
+To enable offline MFA, add the following options to your `/etc/himmelblau/himmelblau.conf` file under the `[global]` section:
+
+```ini
+[global]
+offline_mfa_enabled = true
+# Optional: Specify a comma-separated list of Azure Entra ID Group UUIDs
+# Users must be members of these groups to use offline MFA.
+# offline_mfa_allow_groups = <GROUP_UUID_1>,<GROUP_UUID_2>
+```
+
+Additionally, ensure your PAM configuration for `pam_himmelblau.so` includes the `offline_mfa` option. For example, in `/etc/pam.d/common-auth`:
+
+```
+auth        sufficient    pam_himmelblau.so offline_mfa
+```
+
+### Enrollment
+
+To enroll for offline MFA, users need to set up a local password/PIN and generate a TOTP secret. This process is typically done via a CLI tool that interacts with the `himmelblaud` daemon.
+
+Example (conceptual CLI command):
+
+```bash
+aad-tool enroll-offline-mfa --username <UPN> --password <YOUR_PASSWORD_OR_PIN> [--generate-totp-secret]
+```
+
+If `--generate-totp-secret` is provided, the CLI tool will generate a new TOTP secret, display it (e.g., as a QR code), and securely store it in the local database. Users should then add this secret to their authenticator app (e.g., Microsoft Authenticator, Google Authenticator). If not provided, only the offline password/PIN will be set.
+
+### Usage
+
+When `offline_mfa` is enabled in PAM, during authentication, if the system is offline or cannot reach Azure Entra ID, `pam_himmelblau` will prompt for the local password/PIN and, if configured, the TOTP code.
+
+Example prompt:
+
+```
+Password/PIN:
+TOTP Code (optional):
+```
+
 [![Azure Entra Id Authentication for Linux](img/sambaxp.png)](https://youtu.be/wCibnqVQ_bs "Azure Entra Id Authentication for Linux")
 
 ## Sponsorship

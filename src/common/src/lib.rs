@@ -47,6 +47,8 @@ pub mod hello_pin_complexity;
 #[cfg(target_family = "unix")]
 pub mod idmap_cache;
 #[cfg(target_family = "unix")]
+pub mod offline_mfa;
+#[cfg(target_family = "unix")]
 pub mod idprovider;
 #[cfg(target_family = "unix")]
 pub mod mapping;

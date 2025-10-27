@@ -99,6 +99,21 @@ pub trait CacheTxn {
         hmac_key: &HmacKey,
     ) -> Result<(), CacheError>;
 
+    fn update_account_totp_secret(
+        &mut self,
+        a_uuid: Uuid,
+        secret: &[u8],
+        tpm: &mut BoxedDynTpm,
+        hmac_key: &HmacKey,
+    ) -> Result<(), CacheError>;
+
+    fn get_account_totp_secret(
+        &mut self,
+        a_uuid: Uuid,
+        tpm: &mut BoxedDynTpm,
+        hmac_key: &HmacKey,
+    ) -> Result<Option<Vec<u8>>, CacheError>;
+
     fn check_account_password(
         &mut self,
         a_uuid: Uuid,
@@ -427,6 +442,7 @@ impl<'a> CacheTxn for DbTxn<'a> {
                     spn TEXT NOT NULL UNIQUE,
                     gidnumber INTEGER NOT NULL UNIQUE,
                     password BLOB,
+                    totp_secret BLOB,
                     token BLOB NOT NULL,
                     expiry NUMERIC NOT NULL
                 )
@@ -498,6 +514,16 @@ impl<'a> CacheTxn for DbTxn<'a> {
         }
 
         self.set_db_version(DBV_MAIN, 1)?;
+
+        if db_version < 2 {
+            self.conn
+                .execute(
+                    "ALTER TABLE account_t ADD COLUMN totp_secret BLOB",
+                    [],
+                )
+                .map_err(|e| self.sqlite_error("account_t add totp_secret", &e))?;
+        }
+        self.set_db_version(DBV_MAIN, 2)?;
 
         Ok(())
     }
@@ -856,6 +882,69 @@ impl<'a> CacheTxn for DbTxn<'a> {
             )
             .map_err(|e| self.sqlite_error("update account_t password", &e))
             .map(|_| ())
+    }
+
+    fn update_account_totp_secret(
+        &mut self,
+        a_uuid: Uuid,
+        secret: &[u8],
+        tpm: &mut BoxedDynTpm,
+        hmac_key: &HmacKey,
+    ) -> Result<(), CacheError> {
+        let tpm_ctx: &mut dyn TpmHmacS256 = &mut **tpm;
+        let encrypted_secret = tpm_ctx
+            .hmac_s256_encrypt(hmac_key, secret)
+            .map_err(|e| {
+                error!("TOTP secret encryption error -> {:?}", e);
+                CacheError::Cryptography
+            })?;
+
+        self.conn
+            .execute(
+                "UPDATE account_t SET totp_secret = :data WHERE uuid = :a_uuid",
+                named_params! {
+                    ":a_uuid": &a_uuid.as_hyphenated().to_string(),
+                    ":data": &encrypted_secret,
+                },
+            )
+            .map_err(|e| self.sqlite_error("update account_t totp_secret", &e))
+            .map(|_| ())
+    }
+
+    fn get_account_totp_secret(
+        &mut self,
+        a_uuid: Uuid,
+        tpm: &mut BoxedDynTpm,
+        hmac_key: &HmacKey,
+    ) -> Result<Option<Vec<u8>>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT totp_secret FROM account_t WHERE uuid = :a_uuid AND totp_secret IS NOT NULL")
+            .map_err(|e| self.sqlite_error("select prepare", &e))?;
+
+        let data: Option<Vec<u8>> = stmt
+            .query_row(
+                named_params! {
+                    ":a_uuid": &a_uuid.as_hyphenated().to_string(),
+                },
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| self.sqlite_error("query_row", &e))?;
+
+        match data {
+            Some(encrypted_secret) => {
+                let tpm_ctx: &mut dyn TpmHmacS256 = &mut **tpm;
+                tpm_ctx
+                    .hmac_s256_decrypt(hmac_key, &encrypted_secret)
+                    .map(Some)
+                    .map_err(|e| {
+                        error!("TOTP secret decryption error -> {:?}", e);
+                        CacheError::Cryptography
+                    })
+            }
+            None => Ok(None),
+        }
     }
 
     fn check_account_password(
@@ -1525,6 +1614,101 @@ mod tests {
         assert!(r4.unwrap().0.uuid == uuid::uuid!("799123b2-3802-4b19-b0b8-1ffae2aa9a4b"));
         let r5 = dbtxn.get_account(&id_name2).unwrap();
         assert!(r5.unwrap().0.uuid == uuid::uuid!("0302b99c-f0f6-41ab-9492-852692b0fd16"));
+
+        assert!(dbtxn.commit().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_cache_db_account_totp_secret() {
+        sketching::test_init();
+
+        let db = Db::new("").expect("failed to create.");
+
+        let mut dbtxn = db.write().await;
+        assert!(dbtxn.migrate().is_ok());
+
+        let mut hsm = setup_tpm();
+
+        let auth_value = AuthValue::ephemeral().unwrap();
+
+        let loadable_machine_key = hsm.root_storage_key_create(&auth_value).unwrap();
+        let machine_key = hsm
+            .root_storage_key_load(&auth_value, &loadable_machine_key)
+            .unwrap();
+
+        let loadable_hmac_key = hsm.hmac_s256_create(&machine_key).unwrap();
+        let hmac_key = hsm
+            .hmac_s256_load(&machine_key, &loadable_hmac_key)
+            .unwrap();
+
+        let uuid1 = uuid::uuid!("0302b99c-f0f6-41ab-9492-852692b0fd16");
+        let ut1 = UserToken {
+            name: "testuser".to_string(),
+            spn: "testuser@example.com".to_string(),
+            displayname: "Test User".to_string(),
+            real_gidnumber: Some(2000),
+            gidnumber: 2000,
+            uuid: uuid1,
+            shell: None,
+            groups: Vec::new(),
+            tenant_id: Some(uuid::uuid!("58e8a301-2502-4814-81c5-a4d17c399a45")),
+            valid: true,
+        };
+
+        let test_secret_a = b"secret_a".to_vec();
+        let test_secret_b = b"secret_b".to_vec();
+
+        // Test that with no account, get_account_totp_secret returns None
+        assert!(matches!(
+            dbtxn.get_account_totp_secret(uuid1, &mut hsm, &hmac_key),
+            Ok(None)
+        ));
+
+        // Add an account
+        dbtxn.update_account(&ut1, 0).unwrap();
+
+        // Check with no secret set
+        assert!(matches!(
+            dbtxn.get_account_totp_secret(uuid1, &mut hsm, &hmac_key),
+            Ok(None)
+        ));
+
+        // Update the TOTP secret
+        assert!(dbtxn
+            .update_account_totp_secret(uuid1, &test_secret_a, &mut hsm, &hmac_key)
+            .is_ok());
+
+        // Check it now works
+        assert_eq!(
+            dbtxn
+                .get_account_totp_secret(uuid1, &mut hsm, &hmac_key)
+                .unwrap()
+                .unwrap(),
+            test_secret_a
+        );
+
+        // Update with a different secret
+        assert!(dbtxn
+            .update_account_totp_secret(uuid1, &test_secret_b, &mut hsm, &hmac_key)
+            .is_ok());
+
+        // Check it matches the new secret
+        assert_eq!(
+            dbtxn
+                .get_account_totp_secret(uuid1, &mut hsm, &hmac_key)
+                .unwrap()
+                .unwrap(),
+            test_secret_b
+        );
+
+        // Clear the secret (by passing an empty slice)
+        assert!(dbtxn
+            .update_account_totp_secret(uuid1, &[], &mut hsm, &hmac_key)
+            .is_ok());
+        assert!(matches!(
+            dbtxn.get_account_totp_secret(uuid1, &mut hsm, &hmac_key),
+            Ok(None)
+        ));
 
         assert!(dbtxn.commit().is_ok());
     }

@@ -881,6 +881,17 @@ impl HimmelblauConfig {
             .get("global", "user_map_file")
             .unwrap_or(DEFAULT_USER_MAP_FILE.to_string())
     }
+
+    pub fn get_offline_mfa_enabled(&self) -> bool {
+        match_bool(self.config.get("global", "offline_mfa_enabled"), false)
+    }
+
+    pub fn get_offline_mfa_allow_groups(&self) -> Vec<String> {
+        match self.config.get("global", "offline_mfa_allow_groups") {
+            Some(val) => val.split(',').map(|s| s.trim().to_string()).collect(),
+            None => vec![],
+        }
+    }
 }
 
 impl fmt::Debug for HimmelblauConfig {

@@ -74,6 +74,7 @@ pub enum PamAuthRequest {
     SetupPin { pin: String },
     Pin { cred: String },
     Fido { assertion: String },
+    OfflineAuth { password: String, totp_code: Option<String> },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -89,6 +90,7 @@ pub enum ClientRequest {
     PamAccountAllowed(String),
     PamAccountBeginSession(String),
     PamChangeAuthToken(String, String, String, String),
+    EnrollOfflineMFA { account_id: String, password: String, totp_secret: Option<Vec<u8>> },
     InvalidateCache,
     ClearCache,
     Status,
